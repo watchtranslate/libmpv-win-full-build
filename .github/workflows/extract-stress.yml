@@ -1,0 +1,57 @@
+# Manual stress test of the released libmpv-2.dll on Windows: long generated files,
+# 30 s PCM windows from short-lived instances while another instance plays and seeks.
+name: extract-stress
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Stress time per process
+        default: "90"
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [mp4, aac]
+        seed: [1, 2]
+    defaults:
+      run:
+        shell: bash
+    env:
+      SECONDS_PER_RUN: ${{ inputs.seconds }}
+      KIND: ${{ matrix.kind }}
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the released DLL
+        run: |
+          curl -fsSLO https://github.com/watchtranslate/libmpv-win-full-build/releases/download/wt-fulldec.2/mpv-dev-x86_64-wt-fulldec.2.7z
+          echo "fb4ab6cb6467f71be358afc99b4b70af7578814699760c844559e933acf5f01a *mpv-dev-x86_64-wt-fulldec.2.7z" | sha256sum -c
+          7z x -y -omedia-lib mpv-dev-x86_64-wt-fulldec.2.7z > /dev/null
+          find media-lib -name '*.dll'
+      - name: Generate a 7407 s sample
+        run: |
+          python -m pip install -q imageio-ffmpeg==0.6.0
+          FF=$(python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe().replace(chr(92), '/'))")
+          "$FF" -v error -y -f lavfi -i testsrc2=s=1280x720:r=24 -f lavfi -i "anoisesrc=a=0.2:r=48000" -t 60 \
+            -c:v libx264 -preset ultrafast -g 48 -b:v 2500k -minrate 2500k -maxrate 2500k -bufsize 2500k -x264-params nal-hrd=cbr \
+            -c:a aac -b:a 160k -ac 2 seed.mp4
+          if [ "$KIND" = mp4 ]; then
+            "$FF" -v error -y -stream_loop -1 -i seed.mp4 -t 7407 -c copy sample.mp4
+          else
+            "$FF" -v error -y -stream_loop -1 -i seed.mp4 -t 7407 -vn -c copy sample.aac
+          fi
+          ls -l sample.*
+      - name: Control (the failure must be detectable)
+        run: python tests/extract_stress.py "$(find media-lib -name 'libmpv-2.dll' | head -1)" "sample.$KIND" control
+      - name: Stress
+        run: |
+          DLL=$(find media-lib -name 'libmpv-2.dll' | head -1)
+          python tests/extract_stress.py "$DLL" "sample.$KIND" stress "$SECONDS_PER_RUN" "$SEED" > a.txt 2>&1 & A=$!
+          python tests/extract_stress.py "$DLL" "sample.$KIND" stress "$SECONDS_PER_RUN" "$((SEED + 10))" > b.txt 2>&1 & B=$!
+          RC=0; wait $A || RC=$?; wait $B || RC=$?
+          cat a.txt b.txt; exit $RC
